@@ -1,0 +1,186 @@
+rules_version = '2';
+// قواعد قاعدة بيانات «منتقيات الشعر».
+// المطوّر يُعرَف ببريده الموثّق في حساب جوجل.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isDev() { return signedIn() && request.auth.token.email == 'www774475437@gmail.com' && request.auth.token.email_verified == true; }
+    function me(uid) { return signedIn() && request.auth.uid == uid; }
+    // المشرفون: يضيفهم المطوّر ببريدهم في config/mods، ولكل واحد صلاحياته.
+    function modsList() { return get(/databases/$(database)/documents/config/mods).data.list; }
+    // المشرف يُعرف بحسابه (إن اختاره المطوّر من صفحته الشخصية) أو ببريده الموثّق.
+    function myPerms() {
+      return request.auth.uid in modsList() ? modsList()[request.auth.uid]
+        : ((request.auth.token.email_verified == true && request.auth.token.email in modsList()) ? modsList()[request.auth.token.email] : []);
+    }
+    function can(p) { return isDev() || (signedIn() && p in myPerms()); }
+    function notBanned() { return !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('banned', false)); }
+
+    // سجلّ واحد لكل مستخدم: الاسم والرقم الشخصي والعدادات (قراءة واحدة).
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if me(uid);
+      // لا يغيّر المستخدم اشتراكه ولا حظره بنفسه.
+      allow update: if isDev()
+        || (can('حظر') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['banned', 'grants']))
+        // «إيقاف»: إنذار وإيقاف مؤقت فقط، بلا حظر دائم ولا شارات.
+        || (can('إيقاف') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['grants'])
+            && request.resource.data.grants.diff(resource.data.get('grants', {})).affectedKeys().hasOnly(['until', 'reason', 'at', 'warns', 'nWarn', 'inbox']))
+        // «منع من الخلفيات»: يمنع قارئاً من إضافة الخلفيات ويرفع المنع، ولا يمسّ غير ذلك.
+        || (can('منع من الخلفيات') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['grants'])
+            && request.resource.data.grants.diff(resource.data.get('grants', {})).affectedKeys().hasOnly(['noBg']))
+        || (me(uid)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['plus', 'plusHistory', 'banned', 'grants', 'publicId']));
+      // «احذف حسابي»: يحذف القارئ سجلّه بنفسه.
+      allow delete: if isDev() || me(uid);
+    }
+    // الرقم الشخصي (٧ أرقام) → حساب صاحبه.
+    match /ids/{publicId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow update: if isDev();
+      allow delete: if isDev() || (signedIn() && resource.data.uid == request.auth.uid);
+    }
+    // الاقتباسات المنشورة.
+    match /quotes/{id} {
+      allow read: if true;
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid && notBanned();
+      allow update: if signedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']); // الإعجابات
+      allow delete: if can('مراجعة') || (signedIn() && resource.data.uid == request.auth.uid);
+    }
+    // عدد الإعجابات المشترك لكل قصيدة: يقرأه الجميع، ويُزاد فقط دفعةً كل ثلاث ساعات.
+    match /likeCounts/{id} {
+      allow read: if true;
+      allow create, update: if signedIn() && request.resource.data.keys().hasOnly(['n']) && request.resource.data.n is int;
+    }
+    // اختبارات المعلّم: يقرؤها المعلّم وطلابه.
+    match /tests/{id} {
+      allow create: if signedIn() && request.resource.data.teacher == request.auth.uid;
+      allow read: if signedIn() && (resource.data.teacher == request.auth.uid || request.auth.uid in resource.data.students || isDev());
+      allow update: if signedIn() && (resource.data.teacher == request.auth.uid || request.auth.uid in resource.data.students);
+    }
+    // لوحة الصدارة: يقرؤها الجميع، ويكتب كل واحد نتيجته فقط.
+    match /board/{uid} { allow read: if true; allow write: if me(uid); }
+    // البلاغات والرسائل وطلبات التصميم: يكتبها المستخدم، ويقرؤها المطوّر.
+    match /reports/{id}  { allow create: if signedIn(); allow read, update: if can('حظر') || can('بلاغات'); allow delete: if can('حظر'); }
+    match /messages/{id} {
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow read: if can('رسائل') || (signedIn() && resource.data.uid == request.auth.uid);
+      allow update, delete: if can('رسائل');
+    }
+    match /orders/{id} {
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow read: if isDev() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow update, delete: if isDev();
+    }
+    // إعدادات عامة (مثل إظهار الاشتراك) والإحصائيات المجمّعة.
+    // مشرف الشواهد (لكل العلماء أو لعالم واحد) يغيّر قائمتي الإظهار والإخفاء فقط.
+    function shMod() { return signedIn() && myPerms().hasAny(['شواهد', 'شواهد: ابن القيم', 'شواهد: ابن تيمية', 'شواهد: ابن الجوزي', 'شواهد: ابن باز', 'شواهد: ابن عثيمين', 'كتب الشعر']); }
+    match /config/{id} {
+      allow read: if true;
+      allow write: if isDev() || (id == 'marks' && can('توثيق'));
+      allow update: if id == 'marks' && shMod() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['shShown', 'shHidden']);
+      // مشرف «إخفاء»: قائمته الخاصة بما أخفاه من الأبيات، ولا يمسّ ما أخفاه المطوّر.
+      allow update: if id == 'marks' && can('إخفاء') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['modHidden']);
+      // مشرف «تحرير»: تصحيحات النص واسم الشاعر في سجلّها الخاص.
+      allow create, update: if id == 'edits' && can('تحرير');
+      // مشرف «توقيت»: يرسل توقيته لينتظر الاعتماد. ومشرف «توقيت موثّق»: يعتمد ويظهر توقيته فوراً. ولا يحذفان تسجيلاً.
+      allow create, update: if id == 'recitals' && can('توقيت') && (resource == null || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pending']));
+      allow create, update: if id == 'recitals' && can('توقيت موثّق') && (resource == null || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['times', 'pending']));
+    }
+    // سجلّ المشرفين: يكتب كل واحد سطره، ويقرؤه المطوّر وحده.
+    match /modlog/{id} {
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow read, delete: if isDev();
+    }
+    // المنتدى: رسائل كل يوم في سجلّ واحد. يكتب فيه من يُسمح له الآن، والمشرفون («منتدى») يديرونه.
+    function fState() { return get(/databases/$(database)/documents/forum/state).data; }
+    function fMod() { return can('منتدى'); }
+    function fPlus() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('plus', false) == true; }
+    function fMaySend() {
+      return signedIn() && request.time.toMillis() < fState().get('openUntil', 0)
+        && !(request.auth.uid in fState().get('banned', []))
+        && (fState().get('who', 'dev') == 'all' || (fState().get('who', 'dev') == 'plus' && fPlus()));
+    }
+    function fDay(id) { return id.matches('d[0-9]+_[0-9]+'); }
+    match /forum/{id} {
+      allow read: if id == 'state' || fDay(id) || fMod();
+      // الإعدادات التي للمطوّر وحده لا يغيّرها المشرف.
+      allow write: if isDev() || (fMod() && (id != 'state' || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['who', 'openUntil', 'auto', 'gap', 'newbie'])));
+      allow create: if fDay(id) && fMaySend() && request.resource.data.msgs.size() == 1;
+      allow update: if (fDay(id) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['msgs'])
+          && ((fMaySend() && request.resource.data.msgs.size() == resource.data.msgs.size() + 1)
+              // حذف العضو رسالته
+              || (signedIn() && request.resource.data.msgs.size() == resource.data.msgs.size() - 1)))
+        // قوائم الانتظار والمشكوك فيها والسجلّ: يضيف إليها العضو سطراً، ولا يقرؤها.
+        || (id in ['pending', 'sus', 'log'] && signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['msgs'])
+          && request.resource.data.msgs.size() == resource.data.msgs.size() + 1);
+    }
+    // ما يخص عضواً واحداً في المنتدى: الإنذارات والتجميد والرسائل الخاصة من الإشراف.
+    match /forum_notes/{uid} {
+      allow read: if me(uid) || fMod();
+      allow write: if fMod();
+      allow create: if me(uid) && !request.resource.data.keys().hasAny(['review']);
+      allow update: if me(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['strikes', 'frozenUntil', 'notes', 'seen', 'name'])
+        && request.resource.data.get('frozenUntil', 0) >= resource.data.get('frozenUntil', 0);
+    }
+    // المطوّر وكل مشرف مهما كانت صلاحياته.
+    function isStaff() {
+      return isDev() || (signedIn() && (request.auth.uid in modsList()
+        || (request.auth.token.email_verified == true && request.auth.token.email in modsList())));
+    }
+    // إلقاءات القرّاء: يرسل القارئ إلقاءه (صوت لكل بيت) فينتظر («pending») حتى يقبله المطوّر أو مشرف «إلقاء».
+    // المقبول («approved») والمحذوف («removed») يقرؤه مستودع التخزين في GitHub بلا حساب.
+    match /voices/{id} {
+      allow get: if resource == null;
+      allow read: if resource.data.status == 'approved' || resource.data.status == 'removed'
+        || (signedIn() && resource.data.uid == request.auth.uid) || can('إلقاء');
+      allow create, update: if signedIn() && request.resource.data.uid == request.auth.uid
+        && id.matches('^' + request.auth.uid + '_.*') && request.resource.data.status == 'pending'
+        && request.resource.data.stored == false && request.resource.data.size() < 14
+        && (resource == null || resource.data.uid == request.auth.uid);
+      allow update: if can('إلقاء');
+      allow delete: if can('إلقاء') || (signedIn() && resource.data.uid == request.auth.uid);
+    }
+    // خلفيات الصفحات الشخصية: صورة القارئ تنتظر («pending») حتى يقبلها المطوّر أو مشرف «صور».
+    // المقبولة («approved») والمحذوفة («removed») يقرؤها مستودع التخزين في GitHub بلا حساب.
+    match /backgrounds/{uid} {
+      function bgStaff() { return can('صور') || can('حذف خلفية') || can('منع من الخلفيات'); }
+      // عدد الرفض المتتالي: يزيده المراجع ويصفّره، ولا يغيّره صاحب الصورة.
+      function rejOf(d) { return d == null ? 0 : d.data.get('rej', 0); }
+      function noBg() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('grants', {}).get('noBg', false) == true; }
+      allow get: if resource == null;
+      allow read: if resource.data.status == 'approved' || resource.data.status == 'removed' || me(uid) || bgStaff();
+      allow create, update: if me(uid) && request.resource.data.uid == uid && request.resource.data.size() < 14
+        && request.resource.data.get('rej', 0) == rejOf(resource)
+        && (request.resource.data.status == 'removed' || isStaff()
+          || (request.resource.data.status == 'pending' && !noBg() && rejOf(resource) < 3));
+      // بعد وصول الصورة إلى المستودع يحذف صاحبها نسختها من هنا، ولا يغيّر غير ذلك.
+      allow update: if me(uid) && resource.data.status == 'approved'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['data', 'stored'])
+        && !('data' in request.resource.data) && request.resource.data.stored == true;
+      allow update: if bgStaff();
+      allow delete: if (me(uid) && rejOf(resource) == 0) || can('صور');
+    }
+    // صور المطوّر والمشرفين في المنتدى («forum»: يراها الجميع) وفي رسائل المشرفين («mod»: لهم وحدهم).
+    match /pics/{id} {
+      allow get: if resource == null || resource.data.where == 'forum' || isStaff();
+      allow create: if isStaff() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.where in ['forum', 'mod'] && request.resource.data.size() < 8;
+      allow delete: if isDev() || (signedIn() && resource.data.uid == request.auth.uid) || can('منتدى');
+    }
+    // رسائل المشرفين: غرفة واحدة للمطوّر والمشرفين، والمطوّر وحده يغلقها ويفتحها.
+    match /modchat/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff();
+      allow update: if isDev() || (isStaff() && resource.data.get('open', true) == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['msgs']));
+    }
+    // نسخة الحساب الكاملة (خاصة بصاحبها)، وعدّاد الأجهزة التي فتحت التطبيق.
+    match /saves/{uid}  { allow read, write: if me(uid); }
+    match /visits/{device} { allow create: if true; allow read: if isDev(); }
+    match /stats/{id}  { allow read: if isDev(); allow update, create: if signedIn(); }
+  }
+}
